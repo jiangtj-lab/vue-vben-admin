@@ -1,11 +1,13 @@
 <script lang="ts" setup>
 import type { SystemConfigApi } from '#/api';
+import type { ProblemDetail } from '#/types/openapi';
 
 import { computed, onMounted, ref, watch } from 'vue';
 
 import { Page } from '@vben/common-ui';
 
 import {
+  ElAlert,
   ElButton,
   ElCollapse,
   ElCollapseItem,
@@ -23,6 +25,7 @@ import {
 } from 'element-plus';
 
 import {
+  getSystemConfigOptionsApi,
   getSystemConfigPropertiesApi,
   listSystemConfigsApi,
   refreshSystemConfigApi,
@@ -168,6 +171,122 @@ function parseJson(text: string): { ok: boolean; value: unknown } {
   }
 }
 
+/* ---------------------- 候选项按需加载（SERVER） ---------------------- */
+/** 一次编辑会话内的候选项缓存：key -> options，关闭编辑框后清空 */
+const optionCache = new Map<string, SystemConfigApi.ProviderEntry[]>();
+/** 当前编辑项的候选项（仅 SERVER 来源会写入） */
+const editOptions = ref<SystemConfigApi.ProviderEntry[]>([]);
+const optionsLoading = ref(false);
+const optionsError = ref('');
+/** 请求令牌：切换/关闭编辑框后忽略过期的响应 */
+let optionsToken = 0;
+
+/** 是否为需要按需加载候选项的选择类配置项（缺失 providerSource 按 LOCAL 处理） */
+function isServerOptions(item: null | SystemConfigApi.ItemInfo) {
+  if (!item) {
+    return false;
+  }
+  if (item.type !== 'SELECT' && item.type !== 'MULTI_SELECT') {
+    return false;
+  }
+  return (item.providerSource ?? 'LOCAL') === 'SERVER';
+}
+
+const needsServerOptions = computed(() => isServerOptions(editing.value));
+
+/** 当前值列表，多选为逗号分隔后的结果 */
+const currentValues = computed(() => {
+  if (!editing.value) {
+    return [];
+  }
+  if (editing.value.type === 'MULTI_SELECT') {
+    return editArray.value;
+  }
+  return editText.value ? [editText.value] : [];
+});
+
+/**
+ * 渲染用的候选项：
+ * SERVER 使用按需加载结果，LOCAL 直接使用配置项自带的 provider；
+ * 当前值不在候选项中时补充临时选项（label 显示原值），避免回显为空。
+ */
+const selectOptions = computed<SystemConfigApi.ProviderEntry[]>(() => {
+  const base = needsServerOptions.value
+    ? editOptions.value
+    : (editing.value?.provider ?? []);
+  const known = new Set(base.map((option) => option.first));
+  const extra = currentValues.value
+    .filter((value) => !known.has(value))
+    .map((value) => ({ first: value, second: value }));
+  return [...base, ...extra];
+});
+
+/** 候选项未就绪时禁止提交，避免用户在选项不全时保存 */
+const optionsBlocked = computed(
+  () =>
+    needsServerOptions.value &&
+    (optionsLoading.value || optionsError.value !== ''),
+);
+
+/** 把请求异常转换为编辑框内可展示的提示 */
+function resolveOptionsError(error: unknown) {
+  const response = (
+    error as { response?: { data?: ProblemDetail; status?: number } }
+  )?.response;
+  const detail = response?.data?.detail || response?.data?.title;
+  if (detail) {
+    return `候选项加载失败：${detail}`;
+  }
+  if (response?.status) {
+    return `候选项加载失败（HTTP ${response.status}），请重试`;
+  }
+  return '候选项加载失败，请检查网络后重试';
+}
+
+/**
+ * 加载 SERVER 候选项（仅在打开编辑框、或用户点击重试时调用）
+ * @param force 是否忽略本次会话缓存
+ */
+async function loadOptions(item: SystemConfigApi.ItemInfo, force = false) {
+  const cached = optionCache.get(item.key);
+  if (cached && !force) {
+    editOptions.value = cached;
+    optionsError.value = '';
+    optionsLoading.value = false;
+    return;
+  }
+
+  const token = ++optionsToken;
+  optionsLoading.value = true;
+  optionsError.value = '';
+  try {
+    const list = await getSystemConfigOptionsApi(item.key, item.providerUrl);
+    if (token !== optionsToken) {
+      return;
+    }
+    const options = list ?? [];
+    optionCache.set(item.key, options);
+    editOptions.value = options;
+  } catch (error) {
+    if (token !== optionsToken) {
+      return;
+    }
+    // 保留错误状态交给编辑框展示重试入口，不要静默渲染成空下拉
+    editOptions.value = [];
+    optionsError.value = resolveOptionsError(error);
+  } finally {
+    if (token === optionsToken) {
+      optionsLoading.value = false;
+    }
+  }
+}
+
+function retryOptions() {
+  if (editing.value) {
+    void loadOptions(editing.value, true);
+  }
+}
+
 function openEdit(item: SystemConfigApi.ItemInfo) {
   editing.value = item;
   editText.value = item.value ?? '';
@@ -183,7 +302,28 @@ function openEdit(item: SystemConfigApi.ItemInfo) {
   editJson.value = parsed.ok ? parsed.value : null;
   jsonMode.value = hasJsonSchema(item) && parsed.ok ? 'form' : 'source';
 
+  // 重置本次编辑会话的候选项状态
+  optionsToken += 1;
+  editOptions.value = [];
+  optionsLoading.value = false;
+  optionsError.value = '';
+
   dialogVisible.value = true;
+
+  if (isServerOptions(item)) {
+    // 只在打开编辑框时请求一次候选项，列表渲染不触发
+    void loadOptions(item);
+  }
+}
+
+/** 关闭编辑框后失效本次会话的候选项缓存 */
+function handleDialogClosed() {
+  optionsToken += 1;
+  optionCache.clear();
+  editOptions.value = [];
+  optionsLoading.value = false;
+  optionsError.value = '';
+  editing.value = null;
 }
 
 /** 表单/源码模式切换：切换前先同步两边的值 */
@@ -226,7 +366,7 @@ function buildValue() {
 }
 
 async function save() {
-  if (!editing.value) {
+  if (!editing.value || optionsBlocked.value) {
     return;
   }
   saving.value = true;
@@ -250,6 +390,12 @@ async function save() {
 }
 
 /* -------------------------- 其它操作 -------------------------- */
+/** 列表展示值：优先使用后端格式化值，为空时回退原值 */
+function displayValue(item: SystemConfigApi.ItemInfo) {
+  const text = item.formatedValue ?? item.value;
+  return text || '（空）';
+}
+
 async function restore(item: SystemConfigApi.ItemInfo) {
   try {
     await ElMessageBox.confirm(`确认恢复「${item.name}」的默认值？`, '提示', {
@@ -363,7 +509,7 @@ onMounted(load);
                     {{ item.key }} · {{ item.description }}
                   </div>
                   <div class="mt-2 font-mono text-sm break-all">
-                    {{ item.formatedValue || item.value || '（空）' }}
+                    {{ displayValue(item) }}
                   </div>
                 </div>
                 <div class="flex shrink-0 items-center">
@@ -394,6 +540,7 @@ onMounted(load);
       :close-on-click-modal="false"
       :title="`编辑配置：${editing?.name ?? ''}`"
       :width="jsonSchemaEnabled ? '680px' : '560px'"
+      @closed="handleDialogClosed"
     >
       <div v-if="editing" class="flex flex-col gap-3">
         <div class="text-muted-foreground font-mono text-xs">
@@ -403,15 +550,27 @@ onMounted(load);
           {{ editing.description }}
         </div>
 
+        <ElAlert
+          v-if="optionsError"
+          :closable="false"
+          show-icon
+          :title="optionsError"
+          type="error"
+        >
+          <ElButton link type="primary" @click="retryOptions">重试</ElButton>
+        </ElAlert>
+
         <ElSwitch v-if="editing.type === 'SWITCH'" v-model="editBool" />
         <ElSelect
           v-else-if="editing.type === 'MULTI_SELECT'"
           v-model="editArray"
           class="w-full"
+          :disabled="optionsBlocked"
+          :loading="optionsLoading"
           multiple
         >
           <ElOption
-            v-for="option in editing.provider"
+            v-for="option in selectOptions"
             :key="option.first"
             :label="option.second"
             :value="option.first"
@@ -421,9 +580,11 @@ onMounted(load);
           v-else-if="editing.type === 'SELECT'"
           v-model="editText"
           class="w-full"
+          :disabled="optionsBlocked"
+          :loading="optionsLoading"
         >
           <ElOption
-            v-for="option in editing.provider"
+            v-for="option in selectOptions"
             :key="option.first"
             :label="option.second"
             :value="option.first"
@@ -488,7 +649,14 @@ onMounted(load);
       </div>
       <template #footer>
         <ElButton @click="dialogVisible = false">取消</ElButton>
-        <ElButton :loading="saving" type="primary" @click="save">保存</ElButton>
+        <ElButton
+          :disabled="optionsBlocked"
+          :loading="saving"
+          type="primary"
+          @click="save"
+        >
+          保存
+        </ElButton>
       </template>
     </ElDialog>
   </Page>

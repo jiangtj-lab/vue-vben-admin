@@ -18,6 +18,9 @@ export namespace SystemConfigApi {
     second: string;
   }
 
+  /** 候选项来源：LOCAL 随配置项返回，SERVER 打开编辑框时按需请求 */
+  export type OptionsSource = 'LOCAL' | 'SERVER';
+
   /** 配置项分组 */
   export interface Group {
     name: string;
@@ -29,7 +32,7 @@ export namespace SystemConfigApi {
   export interface ItemInfo {
     description: string;
     /** 格式化后的展示值（历史拼写） */
-    formatedValue?: string;
+    formatedValue?: null | string;
     group: Group;
     /** 是否存在持久化的覆盖值 */
     isModified: boolean;
@@ -39,8 +42,14 @@ export namespace SystemConfigApi {
     needRefresh: boolean;
     /** 同组内排序号（升序） */
     order: number;
-    /** 可选值列表 */
+    /** 可选值列表；SERVER 来源时为静态兜底值，实际候选项按需请求 */
     provider: ProviderEntry[];
+    /** 服务端选项提供者标识，仅 SERVER 有意义，前端无需解析 */
+    providerKey?: null | string;
+    /** 候选项来源，缺失时按 LOCAL 处理 */
+    providerSource?: OptionsSource;
+    /** 候选项获取地址，为空时使用默认端点 */
+    providerUrl?: null | string;
     /** JSON 类型配置项的结构描述 */
     schema?: JsonSchema;
     /** 是否为敏感项（整体脱敏） */
@@ -97,6 +106,19 @@ export async function getSystemConfigApi(key: string) {
   return requestClient.get<SystemConfigApi.ItemInfo>(
     `/system/configs/${encodeURIComponent(key)}`,
   );
+}
+
+/**
+ * 查询配置项候选项（providerSource 为 SERVER 时，在打开编辑框时调用）
+ * 请求地址优先取配置项的 providerUrl，为空时使用默认端点
+ */
+export async function getSystemConfigOptionsApi(
+  key: string,
+  providerUrl?: null | string,
+): Promise<SystemConfigApi.ProviderEntry[]> {
+  const url =
+    providerUrl || `/system/configs/${encodeURIComponent(key)}/options`;
+  return requestClient.get<SystemConfigApi.ProviderEntry[]>(url);
 }
 
 /**
