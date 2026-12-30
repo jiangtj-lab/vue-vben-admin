@@ -136,6 +136,8 @@ describe('useVbenForm integration', () => {
   });
 
   it('uses model updates as the primary channel and preserves empty strings', async () => {
+    // TanStack Form schedules async validation on a timer.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const validateValue = vi.fn();
     const [Form, formApi] = useVbenForm({
       schema: [
@@ -155,10 +157,33 @@ describe('useVbenForm integration', () => {
     const initialValidationCount = validateValue.mock.calls.length;
 
     await wrapper.get('input').setValue('');
-    await flushPromises();
+    await vi.runAllTimersAsync();
 
     expect(await formApi.getValues()).toEqual({ name: '' });
     expect(validateValue).toHaveBeenCalledTimes(initialValidationCount + 1);
+  });
+
+  it('binds the built-in VbenCheckbox through modelValue', async () => {
+    const [Form, formApi] = useVbenForm({
+      schema: [
+        {
+          component: 'VbenCheckbox',
+          fieldName: 'agreePolicy',
+          label: 'Agree',
+          rules: z.boolean().refine((value) => value, 'Agreement required'),
+        },
+      ],
+      showDefaultActions: false,
+    });
+    const wrapper = mount(Form, { attachTo: document.body });
+    wrappers.push(wrapper);
+    await flushPromises();
+
+    await wrapper.get('button[role="checkbox"]').trigger('click');
+    await flushPromises();
+
+    expect(await formApi.getValues()).toEqual({ agreePolicy: true });
+    expect(await formApi.validate()).toEqual({ errors: {}, valid: true });
   });
 
   it('keeps only the active model protocol in field slot componentProps', async () => {
@@ -940,6 +965,8 @@ describe('useVbenForm integration', () => {
   });
 
   it('respects blur and change validation triggers', async () => {
+    // TanStack Form schedules async validation on a timer.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const [Form] = useVbenForm({
       schema: [
         {
@@ -960,19 +987,19 @@ describe('useVbenForm integration', () => {
     const input = wrapper.get('input');
 
     await input.setValue('');
-    await flushPromises();
+    await vi.runAllTimersAsync();
     expect(wrapper.text()).not.toContain('Name is required');
 
     await input.trigger('blur');
-    await flushPromises();
+    await vi.runAllTimersAsync();
     expect(wrapper.text()).toContain('Name is required');
 
     await input.setValue('Ada');
-    await flushPromises();
+    await vi.runAllTimersAsync();
     expect(wrapper.text()).not.toContain('Name is required');
 
     await input.trigger('blur');
-    await flushPromises();
+    await vi.runAllTimersAsync();
     expect(wrapper.text()).not.toContain('Name is required');
   });
 
@@ -1052,6 +1079,7 @@ describe('useVbenForm integration', () => {
   });
 
   it('does not expose raw values through native form submit events', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const onSubmit = vi.fn();
     const [Form, formApi] = useVbenForm({
       schema: [
@@ -1070,7 +1098,7 @@ describe('useVbenForm integration', () => {
 
     await formApi.setFieldValue('name', ' raw ');
     await wrapper.get('form').trigger('submit');
-    await flushPromises();
+    await vi.runAllTimersAsync();
 
     expect(onSubmit).toHaveBeenCalledOnce();
     expect(onSubmit).toHaveBeenCalledWith(undefined);

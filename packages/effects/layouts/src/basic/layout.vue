@@ -172,6 +172,7 @@ const {
   sidebarActive,
   sidebarMenus,
   mixHeaderMenus,
+  headerToggleSidebar,
   sidebarVisible,
 } = useMixedMenu();
 
@@ -241,8 +242,7 @@ function refreshAll() {
   refresh();
 }
 
-// 语言更新后，刷新页面
-// i18n.global.locale会在preference.app.locale变更之后才会更新，因此watchpreference.app.locale是不合适的，刷新页面时可能语言配置尚未完全加载完成
+// 语言资源提交后再刷新页面。
 watch(i18n.global.locale, refreshAll, { flush: 'post' });
 
 // 时区更新后，刷新页面
@@ -271,7 +271,7 @@ const headerSlots = computed(() => {
     :header-hidden="preferences.header.hidden"
     :header-mode="preferences.header.mode"
     :header-theme="headerTheme"
-    :header-toggle-sidebar-button="preferences.widget.sidebarToggle"
+    :header-toggle-sidebar-button="headerToggleSidebar"
     :header-visible="preferences.header.enable"
     :is-mobile="preferences.app.isMobile"
     :layout="layout"

@@ -499,6 +499,39 @@ test('keeps all header modes bound to the layout scroll container', async ({
   }
 });
 
+test('keeps the mobile header and tab bar in the viewport', async ({
+  layoutPage,
+}) => {
+  await configureDesktopRolePage(layoutPage);
+  const header = layoutPage.locator('[data-layout-region="header"]');
+  const accountMenu = header
+    .locator('header button[aria-haspopup="menu"]')
+    .last();
+
+  for (const width of [390, 320]) {
+    await layoutPage.setViewportSize({ height: 844, width });
+    await expect(
+      layoutPage.locator('[data-layout-region="layout"]'),
+    ).toHaveAttribute('data-mobile', 'true');
+    await expect
+      .poll(async () => {
+        const rect = await header.boundingBox();
+        return rect && [rect.x, rect.width];
+      })
+      .toEqual([0, width]);
+    await expect(header.locator('section')).toBeInViewport({ ratio: 1 });
+    await expect(accountMenu).toBeInViewport({ ratio: 1 });
+  }
+
+  const actions = header.locator('[data-layout-region="header-actions"]');
+  const lastAction = actions.getByRole('button').last();
+  await lastAction.scrollIntoViewIfNeeded();
+  await expect(lastAction).toBeInViewport({ ratio: 1 });
+  await accountMenu.click();
+  await expect(layoutPage.getByRole('menu')).toBeVisible();
+  await layoutPage.keyboard.press('Escape');
+});
+
 test('animates the mobile sidebar without changing the desktop collapse state', async ({
   layoutPage,
 }) => {
@@ -541,6 +574,52 @@ test('animates the mobile sidebar without changing the desktop collapse state', 
   await expect(layout).toHaveAttribute('data-sidebar-collapsed', 'false');
   await expect(sidebar).toBeVisible();
   expect(layoutPage.context().pages()).toHaveLength(1);
+});
+
+test('mirrors the sidebar, header and content in right-to-left documents', async ({
+  layoutPage,
+}) => {
+  await configureDesktopRolePage(layoutPage);
+  await layoutPage.evaluate(() => {
+    document.documentElement.dir = 'rtl';
+  });
+
+  try {
+    for (const layout of ['sidebar-nav', 'sidebar-mixed-nav'] as const) {
+      for (const collapsed of [false, true]) {
+        await updateLayoutPreferences(layoutPage, {
+          app: { layout },
+          sidebar: { collapsed },
+        });
+        const metrics = await getLayoutMetrics(layoutPage);
+        const main = requireRegion(metrics, 'main');
+        const header = requireRegion(metrics, 'header');
+        const sidebar = await layoutPage
+          .locator('[data-layout-region="sidebar"]')
+          .evaluate((element) => ({
+            contentLeft: Math.min(
+              ...[...element.children].map(
+                (child) => child.getBoundingClientRect().left,
+              ),
+            ),
+            right: element.getBoundingClientRect().right,
+          }));
+
+        expect(sidebar.right).toBe(1440);
+        expect(main.left).toBe(0);
+        expect(Math.abs(sidebar.contentLeft - main.right)).toBeLessThanOrEqual(
+          1,
+        );
+        expect(header.left).toBe(main.left);
+        expect(header.right).toBe(main.right);
+        expectNoViewportOverflow(metrics);
+      }
+    }
+  } finally {
+    await layoutPage.evaluate(() => {
+      document.documentElement.dir = 'ltr';
+    });
+  }
 });
 
 test('records desktop sidebar performance metrics', async ({
