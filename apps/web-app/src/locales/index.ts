@@ -2,7 +2,7 @@ import type { Language } from 'element-plus/es/locale';
 
 import type { App } from 'vue';
 
-import type { LocaleSetupOptions, SupportedLanguagesType } from '@vben/locales';
+import type { LocaleSetupOptions } from '@vben/locales';
 
 import { ref } from 'vue';
 
@@ -30,7 +30,7 @@ const localesMap = loadLocalesMapFromDir(
  * 这里也可以改造为从服务端获取翻译数据
  * @param lang
  */
-async function loadMessages(lang: SupportedLanguagesType) {
+async function loadMessages(lang: string) {
   const [appLocaleMessages] = await Promise.all([
     localesMap[lang]?.(),
     loadThirdPartyMessage(lang),
@@ -42,7 +42,7 @@ async function loadMessages(lang: SupportedLanguagesType) {
  * 加载第三方组件库的语言包
  * @param lang
  */
-async function loadThirdPartyMessage(lang: SupportedLanguagesType) {
+async function loadThirdPartyMessage(lang: string) {
   await Promise.all([loadElementLocale(lang), loadDayjsLocale(lang)]);
 }
 
@@ -50,7 +50,7 @@ async function loadThirdPartyMessage(lang: SupportedLanguagesType) {
  * 加载dayjs的语言包
  * @param lang
  */
-async function loadDayjsLocale(lang: SupportedLanguagesType) {
+async function loadDayjsLocale(lang: string) {
   let locale;
   switch (lang) {
     case 'en-US': {
@@ -77,7 +77,7 @@ async function loadDayjsLocale(lang: SupportedLanguagesType) {
  * 加载element-plus的语言包
  * @param lang
  */
-async function loadElementLocale(lang: SupportedLanguagesType) {
+async function loadElementLocale(lang: string) {
   switch (lang) {
     case 'en-US': {
       elementLocale.value = enLocale;
