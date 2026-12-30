@@ -1,0 +1,2414 @@
+# demo-backend OpenAPI 3.0 文档
+#
+# 依据模块内的 controller 编写（src/main/java/com/jiangtj/micro/demobackend/controller）：
+#   LoginController.kt        -> POST /login、GET /me
+#   BookController.kt         -> /books、/books/{id}、/books/form-schema
+#   RoleController.kt         -> /roles、/roles/{id}、/roles/form-schema
+#   UserController.kt         -> /users、/users/roles、/users/{id}、/users/form-schema
+#   PermissionController.kt   -> /permissions、/permissions/{code}
+#   PicUploadController.kt    -> POST /pic/upload
+#   JMicroConfigController.kt -> /system/configs/**
+#
+# 查看 / 校验：
+#   1. 导入 https://editor.swagger.io 或 VS Code 的 OpenAPI (Swagger) Editor 插件
+#   2. npx @redocly/cli lint demo-backend/openapi/openapi.yaml
+#
+# 约定：
+#   - 认证使用请求头 `Authorization: Bearer <JWT>`，token 由 POST /login 获取
+#   - 错误响应统一为 RFC 7807 ProblemDetail（application/problem+json）
+#   - 全局 spring.jackson.default-property-inclusion=NON_NULL，值为 null 的字段不会出现在响应中
+#   - 未标注 @HasLogin / @HasRole / @HasPermission 的接口为公开接口
+#     （如 /login、/books/form-schema、/pic/upload、/system/configs/public）
+#   - 各模块的表单接口（POST/PUT）均配套 GET .../form-schema 返回表单 JSON Schema，
+#     供前端动态渲染新增/修改表单
+
+openapi: 3.0.3
+
+info:
+  title: demo-backend API
+  version: 1.0.0
+  description: |
+    jmicro 的 Servlet 栈演示服务，用于展示 micro-auth（登录/鉴权）、micro-business（图片上传、系统配置）
+    与 micro-sql-jooq（数据访问）的能力。
+
+    内置演示账号（见 `db/migration/V1.1.0.sql`，权限点由可重复脚本 `db/migration/R__sys_permission.sql` 维护）：
+    - `admin` / `admin123`：角色 `admin`，权限 `book:read`、`book:write`
+    - `reader` / `reader123`：角色 `reader`，权限 `book:read`
+
+    鉴权规则：
+    - `book:read`：查看图书
+    - `book:write`：新增/修改图书
+    - `admin` 角色：删除图书、管理系统配置、管理角色、管理用户与查询权限
+    - 权限匹配方式为 simple（`jmicro.auth.permission-match=simple`），前后端权限点一一对应
+    - JWT 只保存角色，不保存权限；权限在鉴权/读取当前用户时按角色解析（Caffeine 缓存，角色权限变更即时失效）
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0.html
+
+servers:
+  - url: http://localhost:17001
+    description: 本地开发（server.port=17001）
+
+tags:
+  - name: Auth
+    description: 登录与当前用户信息（LoginController）
+  - name: Books
+    description: 图书增删改查与表单 Schema（BookController）
+  - name: Role
+    description: 用户角色增删改查（RoleController），仅 admin 角色可访问
+  - name: User
+    description: 用户增删改查（UserController），仅 admin 角色可访问
+  - name: Permission
+    description: 权限字典查询（PermissionController），仅 admin 角色可访问
+  - name: PicUpload
+    description: 图片上传（PicUploadController）
+  - name: JMicroConfig
+    description: 系统配置项管理（JMicroConfigController），仅 admin 角色可访问
+
+paths:
+  # ------------------------------------------------------------------
+  # LoginController
+  # ------------------------------------------------------------------
+  /login:
+    post:
+      tags:
+        - Auth
+      summary: 登录并签发 JWT
+      description: |
+        校验 `sys_user` 表中的账号与 bcrypt 密码，成功后用 HS256 签发 JWT
+        （有效期由 `jmicro.demo.jwt.ttl` 控制，默认 2h）。
+
+        该接口为公开接口，无需携带 token。
+      operationId: login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+            example:
+              username: admin
+              password: admin123
+      responses:
+        '200':
+          description: 登录成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResult'
+              example:
+                token: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.demo-signature
+                username: admin
+                nickname: 管理员
+                roles:
+                  - admin
+                permissions:
+                  - 'book:read'
+                  - 'book:write'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: 用户名或密码错误（含用户不存在、被禁用、密码不匹配）
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetail'
+              example:
+                type: 'about:blank'
+                title: Unauthorized
+                status: 401
+                detail: 用户名或密码错误
+                instance: /login
+
+  /me:
+    get:
+      tags:
+        - Auth
+      summary: 获取当前登录用户
+      description: 需要登录（`@HasLogin`），返回 token 中的主体信息与角色、权限。
+      operationId: getCurrentUser
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 当前登录用户
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MeResult'
+              example:
+                username: reader
+                nickname: 读者
+                roles:
+                  - reader
+                permissions:
+                  - 'book:read'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # ------------------------------------------------------------------
+  # BookController
+  # ------------------------------------------------------------------
+  /books:
+    post:
+      tags:
+        - Books
+      summary: 新增图书
+      description: 需要权限 `book:write`。返回插入后的完整记录（含数据库生成的主键与创建时间）。
+      operationId: createBook
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BookForm'
+            example:
+              title: 测试驱动开发
+              author: Kent Beck
+              isbn: '9787111639428'
+              price: 69.00
+              stock: 2
+      responses:
+        '200':
+          description: 创建成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Book'
+              example:
+                id: 1
+                title: 测试驱动开发
+                author: Kent Beck
+                isbn: '9787111639428'
+                price: 69.00
+                stock: 2
+                createTime: '2026-10-24T10:00:00'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /books/page:
+    get:
+      tags:
+        - Books
+      summary: 分页查询图书
+      description: |
+        需要权限 `book:read`。
+        分页参数使用 Spring Data 约定：`page` 从 1 开始、`size` 默认 20、
+        排序参数名为 `sortQ`，使用 pojo 属性名（如 `sortQ=createTime,desc`），未指定排序时按主键倒序（新书在前）。
+        过滤参数按 `BookQuery` 声明：`title` 模糊匹配（忽略大小写），`author`/`isbn`/`stock` 精确匹配，
+        `minPrice`/`maxPrice` 为闭区间价格过滤。
+      operationId: pageBooks
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Size'
+        - $ref: '#/components/parameters/SortQ'
+        - name: title
+          in: query
+          required: false
+          description: 书名，模糊匹配（忽略大小写）
+          schema:
+            type: string
+          example: 虚拟机
+        - name: author
+          in: query
+          required: false
+          description: 作者，精确匹配
+          schema:
+            type: string
+          example: Robert C. Martin
+        - name: isbn
+          in: query
+          required: false
+          description: ISBN，精确匹配
+          schema:
+            type: string
+          example: '9787115216878'
+        - name: stock
+          in: query
+          required: false
+          description: 库存，精确匹配
+          schema:
+            type: integer
+            format: int32
+          example: 8
+        - name: minPrice
+          in: query
+          required: false
+          description: 价格下限（含）
+          schema:
+            type: number
+            format: bigdecimal
+          example: 60
+        - name: maxPrice
+          in: query
+          required: false
+          description: 价格上限（含）
+          schema:
+            type: number
+            format: bigdecimal
+          example: 100
+      responses:
+        '200':
+          description: 图书分页结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookPage'
+              example:
+                content:
+                  - id: 3
+                    title: 代码整洁之道
+                    author: Robert C. Martin
+                    isbn: '9787115216878'
+                    price: 59.00
+                    stock: 8
+                    createTime: '2026-10-24T10:00:00'
+                page:
+                  size: 20
+                  number: 0
+                  totalElements: 3
+                  totalPages: 1
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /books/form-schema:
+    get:
+      tags:
+        - Books
+      summary: 获取图书表单 JSON Schema
+      description: |
+        返回 `BookForm` 的 JSON Schema（draft 2020-12），供前端动态生成表单。
+        无需认证。
+      operationId: getBookFormSchema
+      security: []
+      responses:
+        '200':
+          description: JSON Schema
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonSchema'
+              example:
+                $schema: 'https://json-schema.org/draft/2020-12/schema'
+                title: BookForm
+                type: object
+                properties:
+                  title:
+                    type: string
+                    maxLength: 128
+                  author:
+                    type: string
+                    maxLength: 64
+                  isbn:
+                    type: string
+                    maxLength: 32
+                  price:
+                    type: number
+                    minimum: 0
+                  stock:
+                    type: integer
+                    minimum: 0
+                required:
+                  - title
+                  - author
+                  - price
+                  - stock
+
+  /books/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 图书主键
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
+        example: 1
+    get:
+      tags:
+        - Books
+      summary: 查询单本图书
+      description: 需要权限 `book:read`。
+      operationId: getBook
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 图书详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Book'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/BookNotFound'
+    put:
+      tags:
+        - Books
+      summary: 修改图书
+      description: 需要权限 `book:write`。全量覆盖 `title`、`author`、`isbn`、`price`、`stock`。
+      operationId: updateBook
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BookForm'
+            example:
+              title: 测试驱动开发（第2版）
+              author: Kent Beck
+              isbn: '9787111639428'
+              price: 79.00
+              stock: 5
+      responses:
+        '200':
+          description: 修改后的图书
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Book'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/BookNotFound'
+    delete:
+      tags:
+        - Books
+      summary: 删除图书
+      description: 需要 `admin` 角色。删除前会先校验记录是否存在。
+      operationId: deleteBook
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 删除成功（无响应体）
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 缺少 admin 角色
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetail'
+              example:
+                type: 'about:blank'
+                title: No Role
+                status: 403
+                detail: "Don't have role<admin>."
+                instance: /books/1
+        '404':
+          $ref: '#/components/responses/BookNotFound'
+
+  # ------------------------------------------------------------------
+  # RoleController
+  # ------------------------------------------------------------------
+  /roles:
+    post:
+      tags:
+        - Role
+      summary: 新增角色
+      description: |
+        仅 `admin` 角色可访问。角色编码 `code` 全局唯一，重复时返回 400；
+        `permissionCodes` 必须存在于 `sys_permission` 字典中（见 `GET /permissions`），否则返回 400。
+      operationId: createRole
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoleForm'
+            example:
+              code: tester
+              name: 测试角色
+              permissionCodes:
+                - 'book:read'
+      responses:
+        '200':
+          description: 创建成功，返回含主键的角色详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoleDetail'
+              example:
+                id: 3
+                code: tester
+                name: 测试角色
+                permissionCodes:
+                  - 'book:read'
+        '400':
+          description: 字段校验失败、角色编码重复或权限编码不存在
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetail'
+              example:
+                type: 'about:blank'
+                title: Bad Request
+                status: 400
+                detail: 角色编码已存在：admin
+                instance: /roles
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /roles/page:
+    get:
+      tags:
+        - Role
+      summary: 分页查询角色
+      description: |
+        仅 `admin` 角色可访问。返回当前页角色及其绑定的权限编码。
+        分页参数 `page`（从 1 开始）、`size`、`sortQ`（pojo 属性名，如 `sortQ=code,asc`）；未指定排序时按主键倒序。
+        过滤参数按 `RoleQuery` 声明：`code` 精确匹配，`name` 模糊匹配（忽略大小写）。
+      operationId: pageRoles
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Size'
+        - $ref: '#/components/parameters/SortQ'
+        - name: code
+          in: query
+          required: false
+          description: 角色编码，精确匹配
+          schema:
+            type: string
+          example: admin
+        - name: name
+          in: query
+          required: false
+          description: 角色名称，模糊匹配（忽略大小写）
+          schema:
+            type: string
+          example: 管理员
+      responses:
+        '200':
+          description: 角色分页结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoleDetailPage'
+              example:
+                content:
+                  - id: 1
+                    code: admin
+                    name: 管理员
+                    permissionCodes:
+                      - 'book:read'
+                      - 'book:write'
+                page:
+                  size: 20
+                  number: 0
+                  totalElements: 2
+                  totalPages: 1
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /roles/form-schema:
+    get:
+      tags:
+        - Role
+      summary: 获取角色表单 JSON Schema
+      description: |
+        仅 `admin` 角色可访问。返回 `RoleForm` 的 JSON Schema（draft 2020-12），
+        供前端动态生成新增/修改角色的表单。
+      operationId: getRoleFormSchema
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: JSON Schema
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonSchema'
+              example:
+                $schema: 'https://json-schema.org/draft/2020-12/schema'
+                title: RoleForm
+                type: object
+                properties:
+                  code:
+                    type: string
+                    minLength: 1
+                    maxLength: 64
+                    pattern: '^[A-Za-z0-9_.:-]+$'
+                  name:
+                    type: string
+                    minLength: 1
+                    maxLength: 64
+                  permissionCodes:
+                    type: array
+                    items:
+                      type: string
+                required:
+                  - code
+                  - name
+                  - permissionCodes
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /roles/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 角色主键
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
+        example: 3
+    get:
+      tags:
+        - Role
+      summary: 查询单个角色
+      description: 仅 `admin` 角色可访问，返回角色绑定的权限编码。
+      operationId: getRole
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 角色详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoleDetail'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/RoleNotFound'
+    put:
+      tags:
+        - Role
+      summary: 修改角色
+      description: |
+        仅 `admin` 角色可访问。`permissionCodes` 整体覆盖该角色的权限绑定，传空数组表示清空。
+        `code` 需保持全局唯一（排除自身）。
+      operationId: updateRole
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoleForm'
+            example:
+              code: tester
+              name: 测试角色（改）
+              permissionCodes:
+                - 'book:read'
+                - 'book:write'
+      responses:
+        '200':
+          description: 修改成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoleDetail'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/RoleNotFound'
+    delete:
+      tags:
+        - Role
+      summary: 删除角色
+      description: |
+        仅 `admin` 角色可访问。同时清理 `sys_user_role` / `sys_role_permission` 中该角色的关联记录
+        （关联表未建外键，由应用层维护）。
+      operationId: deleteRole
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 删除成功（无响应体）
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/RoleNotFound'
+
+  # ------------------------------------------------------------------
+  # UserController
+  # ------------------------------------------------------------------
+  /users:
+    post:
+      tags:
+        - User
+      summary: 新增用户
+      description: |
+        仅 `admin` 角色可访问。用户主体写入 `sys_user`，密码使用 bcrypt 哈希后存储（只入不出）。
+        `username` 全局唯一，重复时返回 400；新增时 `password` 必填，为空返回 400。
+        `roleIds` 必须存在于 `sys_role`（见 `GET /roles/page`），否则返回 400；传入重复 id 会去重。
+        返回的用户详情不包含密码。
+      operationId: createUser
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UserForm'
+            example:
+              username: tester
+              password: tester123
+              nickname: 测试用户
+              enabled: true
+              roleIds:
+                - 2
+      responses:
+        '200':
+          description: 创建成功，返回含主键的用户详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserDetail'
+              example:
+                id: 3
+                username: tester
+                nickname: 测试用户
+                enabled: true
+                roleIds:
+                  - 2
+                createTime: '2026-10-31T10:00:00'
+        '400':
+          description: 字段校验失败、用户名重复、密码为空或角色 id 不存在
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetail'
+              example:
+                type: 'about:blank'
+                title: Bad Request
+                status: 400
+                detail: 用户名已存在：admin
+                instance: /users
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /users/page:
+    get:
+      tags:
+        - User
+      summary: 分页查询用户
+      description: |
+        仅 `admin` 角色可访问。返回当前页用户及其绑定的角色 id（按角色 id 升序）。
+        分页参数 `page`（从 1 开始）、`size`、`sortQ`（pojo 属性名，如 `sortQ=createTime,desc`）；未指定排序时按主键倒序。
+        过滤参数按 `UserQuery` 声明：`username`、`enabled` 精确匹配，`nickname` 模糊匹配（忽略大小写）。
+        响应中不包含密码。
+      operationId: pageUsers
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Size'
+        - $ref: '#/components/parameters/SortQ'
+        - name: username
+          in: query
+          required: false
+          description: 用户名，精确匹配
+          schema:
+            type: string
+          example: admin
+        - name: nickname
+          in: query
+          required: false
+          description: 昵称，模糊匹配（忽略大小写）
+          schema:
+            type: string
+          example: 管理
+        - name: enabled
+          in: query
+          required: false
+          description: 是否启用，精确匹配
+          schema:
+            type: boolean
+          example: true
+      responses:
+        '200':
+          description: 用户分页结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserDetailPage'
+              example:
+                content:
+                  - id: 1
+                    username: admin
+                    nickname: 管理员
+                    enabled: true
+                    roleIds:
+                      - 1
+                    createTime: '2026-10-24T10:00:00'
+                page:
+                  size: 20
+                  number: 0
+                  totalElements: 2
+                  totalPages: 1
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /users/roles:
+    get:
+      tags:
+        - User
+      summary: 查询角色下拉选项
+      description: |
+        仅 `admin` 角色可访问。返回全量角色（按 id 升序），只包含 `id`、`code`、`name`，
+        供用户列表的角色筛选框/选择器使用；需要权限明细时请使用 `GET /roles/page`。
+        该接口为字面量路径，优先于 `/users/{id}` 匹配。
+      operationId: listUserRoleOptions
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 角色选项列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/RoleOption'
+              example:
+                - id: 1
+                  code: admin
+                  name: 管理员
+                - id: 2
+                  code: reader
+                  name: 读者
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /users/form-schema:
+    get:
+      tags:
+        - User
+      summary: 获取用户表单 JSON Schema
+      description: |
+        仅 `admin` 角色可访问。返回 `UserForm` 的 JSON Schema（draft 2020-12），
+        供前端动态生成新增/修改用户的表单。
+        `password` 不在 `required` 中：新增时必填（`minLength=6`），修改时留空表示不修改密码，
+        该差异由前端按场景补充校验；`roleIds` 的可选值来自 `GET /users/roles`。
+      operationId: getUserFormSchema
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: JSON Schema
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonSchema'
+              example:
+                $schema: 'https://json-schema.org/draft/2020-12/schema'
+                title: UserForm
+                type: object
+                properties:
+                  username:
+                    type: string
+                    minLength: 1
+                    maxLength: 64
+                    pattern: '^[A-Za-z0-9_.-]+$'
+                  password:
+                    type: string
+                    minLength: 6
+                    maxLength: 64
+                  nickname:
+                    type: string
+                    maxLength: 64
+                  enabled:
+                    type: boolean
+                  roleIds:
+                    type: array
+                    items:
+                      type: integer
+                required:
+                  - username
+                  - enabled
+                  - roleIds
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /users/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 用户主键
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
+        example: 3
+    get:
+      tags:
+        - User
+      summary: 查询单个用户
+      description: 仅 `admin` 角色可访问，返回用户绑定的角色 id，不包含密码。
+      operationId: getUser
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 用户详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserDetail'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/UserNotFound'
+    put:
+      tags:
+        - User
+      summary: 修改用户
+      description: |
+        仅 `admin` 角色可访问。`password` 留空（或传 null）表示保留原密码，否则按 bcrypt 重新哈希。
+        `roleIds` 整体覆盖该用户的角色绑定，传空数组表示清空；`username` 需保持全局唯一（排除自身）。
+        `nickname` 留空时回退为 `username`。
+      operationId: updateUser
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UserForm'
+            example:
+              username: tester
+              nickname: 测试用户（改）
+              enabled: false
+              roleIds:
+                - 1
+                - 2
+      responses:
+        '200':
+          description: 修改成功，返回更新后的用户详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserDetail'
+              example:
+                id: 3
+                username: tester
+                nickname: 测试用户（改）
+                enabled: false
+                roleIds:
+                  - 1
+                  - 2
+                createTime: '2026-10-31T10:00:00'
+        '400':
+          description: 字段校验失败、用户名重复或角色 id 不存在
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetail'
+              example:
+                type: 'about:blank'
+                title: Bad Request
+                status: 400
+                detail: 未知的角色 id：99
+                instance: /users/3
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/UserNotFound'
+    delete:
+      tags:
+        - User
+      summary: 删除用户
+      description: |
+        仅 `admin` 角色可访问。同时清理 `sys_user_role` 中该用户的角色关联记录
+        （关联表未建外键，由应用层维护）。
+      operationId: deleteUser
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 删除成功（无响应体）
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/UserNotFound'
+
+  # ------------------------------------------------------------------
+  # PermissionController
+  # ------------------------------------------------------------------
+  /permissions:
+    get:
+      tags:
+        - Permission
+      summary: 查询权限字典
+      description: |
+        仅 `admin` 角色可访问。字典内容由 `db/migration/R__sys_permission.sql` 维护。
+
+        权限编码以 `:` 分层，前端可按 `:` 拆分成树：不含 `:` 的编码是分组节点（如 `book`），
+        用于整组勾选或菜单组展示；含 `:` 的编码是具体权限点（如 `book:read`），对应后端鉴权。
+      operationId: listPermissions
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: keyword
+          in: query
+          required: false
+          description: 关键字，同时匹配权限编码与名称（忽略大小写）
+          schema:
+            type: string
+          example: write
+      responses:
+        '200':
+          description: 权限列表，按编码排序（无数据时为空数组）
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Permission'
+              example:
+                - id: 1
+                  code: book
+                  name: 图书模块
+                - id: 2
+                  code: book:read
+                  name: 图书查看权限
+                - id: 3
+                  code: book:write
+                  name: 图书新增/修改权限
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /permissions/{code}:
+    parameters:
+      - name: code
+        in: path
+        required: true
+        description: 权限编码，如 `book:read`
+        schema:
+          type: string
+        example: book:read
+    get:
+      tags:
+        - Permission
+      summary: 按编码查询权限
+      description: 仅 `admin` 角色可访问。
+      operationId: getPermission
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 权限详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Permission'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/PermissionNotFound'
+
+  # ------------------------------------------------------------------
+  # PicUploadController
+  # ------------------------------------------------------------------
+  /pic/upload:
+    post:
+      tags:
+        - PicUpload
+      summary: 上传图片
+      description: |
+        上传到指定目录，实际存储服务商、允许的扩展名、大小限制与目录映射均来自系统配置项
+        （`jmicro.pic.upload.*`，需 `jmicro.config.enabled=true`）。
+
+        该接口当前未添加鉴权注解，属于公开接口，部署时请自行在网关或反向代理层保护。
+      operationId: uploadPic
+      security: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - target
+                - file
+              properties:
+                target:
+                  type: string
+                  description: 上传目录标识，需存在于 `jmicro.pic.upload.dirs` 配置中
+                  example: cover
+                file:
+                  type: string
+                  format: binary
+                  description: 图片文件，扩展名必须在允许列表内，且不能超过大小限制
+            encoding:
+              file:
+                contentType: application/octet-stream
+      responses:
+        '200':
+          description: 上传成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PicUploadResult'
+              example:
+                originalFileName: logo.png
+                fileName: 3f2a9c1e8b7d4a6f9e0c.png
+                fileUrl: https://cdn.example.com/cover/3f2a9c1e8b7d4a6f9e0c.png
+                thumbnailUrl: https://cdn.example.com/cover/3f2a9c1e8b7d4a6f9e0c_thumb.png
+        '400':
+          description: 参数校验错误（未提供 target、target 未配置、文件为空、超出大小、类型不支持）
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetail'
+              examples:
+                targetMissing:
+                  value:
+                    type: 'about:blank'
+                    title: 参数校验错误
+                    status: 400
+                    detail: 请提供上传目标
+                    instance: /pic/upload
+                targetNotConfigured:
+                  value:
+                    type: 'about:blank'
+                    title: 参数校验错误
+                    status: 400
+                    detail: '不存在上传的目标定义，请在配置中添加: jmicro.pic.upload.dirs.cover'
+                    instance: /pic/upload
+                unsupportedType:
+                  value:
+                    type: 'about:blank'
+                    title: 参数校验错误
+                    status: 400
+                    detail: 不支持的文件类型
+                    instance: /pic/upload
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  # ------------------------------------------------------------------
+  # JMicroConfigController（类级别 @HasRole("admin")）
+  # ------------------------------------------------------------------
+  /system/configs:
+    get:
+      tags:
+        - JMicroConfig
+      summary: 查询系统配置项列表
+      description: |
+        仅 `admin` 角色可访问。返回按 group.order、order 排序的配置项；
+        `secret` 项的值已整体脱敏，`secretPaths` 指定的字段已局部脱敏。
+      operationId: listJMicroConfigs
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: tag
+          in: query
+          required: false
+          description: 按 tag 过滤（trim 后忽略大小写，匹配配置项 tag 列表中的任意一项）；为空则返回全部
+          schema:
+            type: string
+          example: pic
+      responses:
+        '200':
+          description: 配置项列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/SystemItemInfo'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 缺少 admin 角色
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetail'
+              example:
+                type: 'about:blank'
+                title: No Role
+                status: 403
+                detail: "Don't have role<admin>."
+                instance: /system/configs
+
+  /system/configs/refresh:
+    post:
+      tags:
+        - JMicroConfig
+      summary: 刷新系统配置缓存
+      description: 清空配置缓存并发布配置刷新事件，仅 `admin` 角色可访问。
+      operationId: refreshJMicroConfig
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 刷新成功（无响应体）
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 缺少 admin 角色
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetail'
+              example:
+                type: 'about:blank'
+                title: No Role
+                status: 403
+                detail: "Don't have role<admin>."
+                instance: /system/configs/refresh
+
+  # ------------------------------------------------------------------
+  # PublicJMicroConfigController（公开接口，无需鉴权）
+  # ------------------------------------------------------------------
+  /system/configs/public:
+    get:
+      tags:
+        - JMicroConfig
+      summary: 查询公开配置项
+      description: |
+        公开接口，无需登录与权限。返回 `tag` 含 `public` 的配置项（如站点名称、站点描述、主题），
+        供前端在未登录时渲染页面基础信息。敏感配置项不会标记为 `public`。
+      operationId: listPublicJMicroConfigs
+      security: []
+      responses:
+        '200':
+          description: 公开配置项列表（按 group.order、order 排序）
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/JMicroConfigItem'
+              example:
+                - key: demo.site.name
+                  name: 站点名称
+                  value: JMicro Demo
+                - key: demo.site.description
+                  name: 站点描述
+                  value: 基于 JMicro 的演示站点
+                - key: demo.site.social-links
+                  name: 社交链接
+                  value: '{"github":"https://github.com/jiangtj/jmicro"}'
+
+  /system/configs/{key}:
+    parameters:
+      - name: key
+        in: path
+        required: true
+        description: 配置项 key（比较时会 trim），如 `demo.site.name`
+        schema:
+          type: string
+        example: demo.site.name
+    get:
+      tags:
+        - JMicroConfig
+      summary: 查询单个配置项
+      description: 仅 `admin` 角色可访问。返回值包含默认值、当前值、是否被覆盖以及前端渲染用的 `schema`。
+      operationId: getJMicroConfig
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 配置项详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SystemItemInfo'
+              example:
+                key: demo.site.name
+                name: 站点名称
+                description: 展示在页面标题与导航栏上的名称
+                value: JMicro Demo
+                secret: false
+                needRefresh: false
+                group:
+                  name: 演示站点
+                  order: 10
+                type: TEXT
+                provider: []
+                order: 0
+                isModified: false
+                tag:
+                  - public
+                secretPaths: []
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 缺少 admin 角色
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetail'
+              example:
+                type: 'about:blank'
+                title: No Role
+                status: 403
+                detail: "Don't have role<admin>."
+                instance: /system/configs/demo.site.name
+        '404':
+          $ref: '#/components/responses/ConfigNotFound'
+    put:
+      tags:
+        - JMicroConfig
+      summary: 写入配置项覆盖值
+      description: |
+        仅 `admin` 角色可访问。值会按配置项类型校验/规范化后持久化到 `sys_config`
+        （JSON 类型会规范化为紧凑单行 JSON），随后返回最新的配置项。
+
+        校验失败（如 SWITCH 类型写入非 `true`/`false`）或 key 不存在时返回 500。
+      operationId: updateJMicroConfig
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JMicroConfigForm'
+            example:
+              value: 我的站点
+      responses:
+        '200':
+          description: 写入后的配置项
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SystemItemInfo'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 缺少 admin 角色
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetail'
+              example:
+                type: 'about:blank'
+                title: No Role
+                status: 403
+                detail: "Don't have role<admin>."
+                instance: /system/configs/demo.site.maintenance
+        '500':
+          description: 配置项不存在或值校验失败
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetail'
+              examples:
+                invalidValue:
+                  value:
+                    type: 'about:blank'
+                    title: 配置错误
+                    status: 500
+                    detail: 仅支持 true / false
+                    instance: /system/configs/demo.site.maintenance
+                unknownKey:
+                  value:
+                    type: 'about:blank'
+                    title: 配置错误
+                    status: 500
+                    detail: 配置项不存在
+                    instance: /system/configs/not.exists
+    delete:
+      tags:
+        - JMicroConfig
+      summary: 删除配置项覆盖值（恢复默认）
+      description: 仅 `admin` 角色可访问。删除 `sys_config` 中的覆盖值并发布刷新事件，返回恢复默认值后的配置项。
+      operationId: resetJMicroConfig
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 恢复默认后的配置项
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SystemItemInfo'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 缺少 admin 角色
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetail'
+              example:
+                type: 'about:blank'
+                title: No Role
+                status: 403
+                detail: "Don't have role<admin>."
+                instance: /system/configs/demo.site.name
+        '404':
+          $ref: '#/components/responses/ConfigNotFound'
+
+  /system/configs/{key}/properties:
+    parameters:
+      - name: key
+        in: path
+        required: true
+        description: 配置项 key（比较时会 trim）
+        schema:
+          type: string
+        example: demo.site.name
+    get:
+      tags:
+        - JMicroConfig
+      summary: 生成可粘贴到 application.properties 的配置行
+      description: |
+        仅 `admin` 角色可访问。返回 `jmicro.config.kv.<key>=<value>` 形式的纯文本，
+        供前端「复制配置」使用；key 中的 `_` 会转换为 `-` 并转小写。
+      operationId: getJMicroConfigProperties
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 配置行
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: jmicro.config.kv.demo.site.name=我的站点
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 缺少 admin 角色
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetail'
+              example:
+                type: 'about:blank'
+                title: No Role
+                status: 403
+                detail: "Don't have role<admin>."
+                instance: /system/configs/demo.site.name/properties
+
+  /system/configs/{key}/options:
+    parameters:
+      - name: key
+        in: path
+        required: true
+        description: 配置项 key（比较时会 trim）
+        schema:
+          type: string
+        example: demo.site.default-role
+    get:
+      tags:
+        - JMicroConfig
+      summary: 查询配置项选项框内容
+      description: |
+        仅 `admin` 角色可访问。前端在打开编辑器时按需调用。
+
+        - `providerSource=SERVER`：选项由服务端动态生成（`SystemItemOptionsProvider`，
+          如从数据库读取），每次请求都返回最新数据
+        - `providerSource=LOCAL`：直接返回静态的 `provider`
+
+        返回元素为 `{first, second}`（`first` 为值、`second` 为显示文本），与
+        `SystemItemInfo.provider` 结构一致。配置项声明了 `providerUrl` 时前端可改用该地址。
+      operationId: getJMicroConfigOptions
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 选项列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ProviderEntry'
+              example:
+                - first: admin
+                  second: 管理员
+                - first: reader
+                  second: 读者
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 缺少 admin 角色
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetail'
+              example:
+                type: 'about:blank'
+                title: No Role
+                status: 403
+                detail: "Don't have role<admin>."
+                instance: /system/configs/demo.site.default-role/options
+        '404':
+          $ref: '#/components/responses/ConfigNotFound'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        `POST /login` 返回的 JWT，请求头格式：`Authorization: Bearer <token>`。
+        签名、issuer 或有效期校验失败时按未登录处理（401）。
+
+  parameters:
+    Page:
+      name: page
+      in: query
+      required: false
+      description: |
+        页码，从 1 开始（`spring.data.web.pageable.one-indexed-parameters=true`）。
+        注意响应中的 `page.number` 仍为 0 起始的页码。
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    Size:
+      name: size
+      in: query
+      required: false
+      description: 每页条数，默认 20
+      schema:
+        type: integer
+        minimum: 1
+        default: 20
+    SortQ:
+      name: sortQ
+      in: query
+      required: false
+      description: |
+        排序条件（参数名由 `spring.data.web.sort.sort-parameter=sortQ` 定制），格式 `属性名[,asc|desc]`；
+        可重复传参（`sortQ=a,asc&sortQ=b,desc`）表示多字段排序。
+        属性名使用 pojo 的驼峰字段名（如 `createTime`），未指定时各接口有稳定的默认排序。
+      schema:
+        type: string
+      example: createTime,desc
+
+  responses:
+    BadRequest:
+      description: 请求体格式错误或字段校验失败
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+          example:
+            type: 'about:blank'
+            title: Bad Request
+            status: 400
+            detail: Invalid request content.
+            instance: /books
+    Unauthorized:
+      description: 未登录或 token 无效
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+          example:
+            type: 'about:blank'
+            title: No Login
+            status: 401
+            detail: You have to take a token for this request.
+            instance: /books
+    Forbidden:
+      description: 已登录但缺少所需权限
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+          example:
+            type: 'about:blank'
+            title: No Permission
+            status: 403
+            detail: "Don't have permission<book:write>."
+            instance: /books
+    BookNotFound:
+      description: 图书不存在
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+          example:
+            type: 'about:blank'
+            title: Not Found
+            status: 404
+            detail: 图书不存在：1
+            instance: /books/1
+    RoleNotFound:
+      description: 角色不存在
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+          example:
+            type: 'about:blank'
+            title: Not Found
+            status: 404
+            detail: 角色不存在：3
+            instance: /roles/3
+    UserNotFound:
+      description: 用户不存在
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+          example:
+            type: 'about:blank'
+            title: Not Found
+            status: 404
+            detail: 用户不存在：3
+            instance: /users/3
+    PermissionNotFound:
+      description: 权限编码不存在
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+          example:
+            type: 'about:blank'
+            title: Not Found
+            status: 404
+            detail: 权限不存在：not:exist
+            instance: /permissions/not:exist
+    ConfigNotFound:
+      description: 配置项不存在
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+          example:
+            type: 'about:blank'
+            title: Not Found
+            status: 404
+            detail: 配置项不存在：not.exists
+            instance: /system/configs/not.exists
+    InternalServerError:
+      description: 服务端异常
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+          example:
+            type: 'about:blank'
+            title: Internal Server Error
+            status: 500
+            detail: 服务端异常
+            instance: /pic/upload
+
+  schemas:
+    PageMeta:
+      type: object
+      description: 分页元信息（Spring Data `PagedModel` 的 `page` 字段，由 `spring.data.web.pageable.serialization-mode=VIA_DTO` 生成）
+      required:
+        - size
+        - number
+        - totalElements
+        - totalPages
+      properties:
+        size:
+          type: integer
+          description: 每页条数
+          example: 20
+        number:
+          type: integer
+          description: 当前页码，从 0 开始（请求参数 `page` 从 1 开始）
+          example: 0
+        totalElements:
+          type: integer
+          format: int64
+          description: 总记录数
+          example: 3
+        totalPages:
+          type: integer
+          description: 总页数
+          example: 1
+
+    BookPage:
+      type: object
+      description: 图书分页结果（直接返回 Spring Data `Page`）
+      required:
+        - content
+        - page
+      properties:
+        content:
+          type: array
+          description: 当前页图书
+          items:
+            $ref: '#/components/schemas/Book'
+        page:
+          $ref: '#/components/schemas/PageMeta'
+
+    RoleDetailPage:
+      type: object
+      description: 角色分页结果（直接返回 Spring Data `Page`）
+      required:
+        - content
+        - page
+      properties:
+        content:
+          type: array
+          description: 当前页角色（含绑定的权限编码）
+          items:
+            $ref: '#/components/schemas/RoleDetail'
+        page:
+          $ref: '#/components/schemas/PageMeta'
+
+    UserDetailPage:
+      type: object
+      description: 用户分页结果（直接返回 Spring Data `Page`）
+      required:
+        - content
+        - page
+      properties:
+        content:
+          type: array
+          description: 当前页用户（含绑定的角色 id）
+          items:
+            $ref: '#/components/schemas/UserDetail'
+        page:
+          $ref: '#/components/schemas/PageMeta'
+
+    ProblemDetail:
+      type: object
+      description: RFC 7807 错误响应（Spring `ProblemDetail`）
+      properties:
+        type:
+          type: string
+          description: 问题类型 URI，内置异常固定为 `about:blank`
+          example: 'about:blank'
+        title:
+          type: string
+          description: 简短标题，如 `No Login`、`No Permission`、`No Role`、`Not Found`
+          example: No Login
+        status:
+          type: integer
+          format: int32
+          description: HTTP 状态码
+          example: 401
+        detail:
+          type: string
+          description: 具体错误说明
+          example: You have to take a token for this request.
+        instance:
+          type: string
+          description: 触发错误的请求路径
+          example: /books
+
+    LoginRequest:
+      type: object
+      description: 登录表单
+      required:
+        - username
+        - password
+      properties:
+        username:
+          type: string
+          minLength: 1
+          description: 用户名（`@NotBlank`）
+          example: admin
+        password:
+          type: string
+          minLength: 1
+          description: 明文密码，服务端使用 bcrypt 与库中哈希比对（`@NotBlank`）
+          example: admin123
+
+    LoginResult:
+      type: object
+      description: 登录结果
+      required:
+        - token
+        - username
+        - nickname
+        - roles
+        - permissions
+      properties:
+        token:
+          type: string
+          description: |
+            HS256 签名的 JWT，后续请求放入 `Authorization: Bearer <token>`。
+            claims 仅包含 `sub` / `name` / `type` / `roles` 等基础信息，**不包含 permissions**：
+            权限由服务端按角色解析并缓存，避免权限点增多后 token 体积膨胀。
+        username:
+          type: string
+          description: 用户名（JWT subject）
+          example: admin
+        nickname:
+          type: string
+          description: 昵称
+          example: 管理员
+        roles:
+          type: array
+          description: 角色编码列表
+          items:
+            type: string
+          example:
+            - admin
+        permissions:
+          type: array
+          description: 权限编码列表（角色间接拥有）
+          items:
+            type: string
+          example:
+            - 'book:read'
+            - 'book:write'
+
+    MeResult:
+      type: object
+      description: 当前登录用户信息
+      required:
+        - username
+        - nickname
+        - roles
+        - permissions
+      properties:
+        username:
+          type: string
+          description: 用户名
+          example: reader
+        nickname:
+          type: string
+          description: 显示名（`$me` 取 token 的 `name` claim，缺省为用户名）
+          example: 读者
+        roles:
+          type: array
+          description: 角色编码列表
+          items:
+            type: string
+        permissions:
+          type: array
+          description: 权限编码列表
+          items:
+            type: string
+
+    Book:
+      type: object
+      description: 图书（jOOQ 生成的 pojo，`null` 字段不会出现在响应中）
+      required:
+        - title
+        - author
+        - createTime
+      properties:
+        id:
+          type: integer
+          format: int64
+          nullable: true
+          description: 主键，创建前为 null，由数据库自增生成
+          example: 1
+        title:
+          type: string
+          maxLength: 128
+          description: 书名
+          example: 测试驱动开发
+        author:
+          type: string
+          maxLength: 64
+          description: 作者
+          example: Kent Beck
+        isbn:
+          type: string
+          maxLength: 32
+          nullable: true
+          description: ISBN
+          example: '9787111639428'
+        price:
+          type: number
+          description: 价格（BigDecimal）
+          example: 69.00
+        stock:
+          type: integer
+          format: int32
+          description: 库存
+          example: 2
+        createTime:
+          type: string
+          format: date-time
+          description: 创建时间（服务端 `LocalDateTime.now()`）
+          example: '2026-10-24T10:00:00'
+
+    BookForm:
+      type: object
+      description: 图书新增/修改请求体
+      required:
+        - title
+        - author
+        - price
+        - stock
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: 书名（`@NotBlank @Size(max = 128)`）
+          example: 测试驱动开发
+        author:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: 作者（`@NotBlank @Size(max = 64)`）
+          example: Kent Beck
+        isbn:
+          type: string
+          maxLength: 32
+          nullable: true
+          description: ISBN，可选（`@Size(max = 32)`）
+          example: '9787111639428'
+        price:
+          type: number
+          minimum: 0
+          description: 价格，不小于 0（`@NotNull @DecimalMin("0")`）
+          example: 69.00
+        stock:
+          type: integer
+          format: int32
+          minimum: 0
+          description: 库存，不小于 0（`@NotNull @Min(0)`）
+          example: 2
+
+    RoleDetail:
+      type: object
+      description: 角色详情（`permissionCodes` 来自 `sys_role_permission`，按编码排序）
+      required:
+        - id
+        - code
+        - name
+        - permissionCodes
+      properties:
+        id:
+          type: integer
+          format: int64
+          description: 主键
+          example: 3
+        code:
+          type: string
+          maxLength: 64
+          description: 角色编码，全局唯一，`@HasRole` 注解使用该值
+          example: tester
+        name:
+          type: string
+          maxLength: 64
+          description: 角色名称
+          example: 测试角色
+        permissionCodes:
+          type: array
+          description: 绑定的权限编码
+          items:
+            type: string
+          example:
+            - 'book:read'
+
+    RoleOption:
+      type: object
+      description: 角色下拉选项（`GET /users/roles` 返回，不含权限明细）
+      required:
+        - id
+        - code
+        - name
+      properties:
+        id:
+          type: integer
+          format: int64
+          description: 角色主键，用于 `UserQuery` 筛选与 `UserForm.roleIds`
+          example: 2
+        code:
+          type: string
+          maxLength: 64
+          description: 角色编码，全局唯一，`@HasRole` 注解使用该值
+          example: reader
+        name:
+          type: string
+          maxLength: 64
+          description: 角色名称，用于下拉框展示
+          example: 读者
+
+    RoleForm:
+      type: object
+      description: 角色新增/修改请求体
+      required:
+        - code
+        - name
+      properties:
+        code:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: '^[A-Za-z0-9_.:-]+$'
+          description: 角色编码（`@NotBlank @Size(max = 64) @Pattern`），全局唯一
+          example: tester
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: 角色名称（`@NotBlank @Size(max = 64)`）
+          example: 测试角色
+        permissionCodes:
+          type: array
+          default: []
+          description: |
+            绑定的权限编码，必须存在于 `sys_permission` 字典中，否则返回 400；
+            修改时整体覆盖，传空数组表示清空该角色的全部权限。
+          items:
+            type: string
+          example:
+            - 'book:read'
+
+    UserDetail:
+      type: object
+      description: 用户详情（不含密码），`roleIds` 来自 `sys_user_role`，按角色 id 升序
+      required:
+        - id
+        - username
+        - nickname
+        - enabled
+        - roleIds
+        - createTime
+      properties:
+        id:
+          type: integer
+          format: int64
+          description: 主键
+          example: 3
+        username:
+          type: string
+          maxLength: 64
+          description: 用户名，全局唯一，也是登录名与 JWT subject
+          example: tester
+        nickname:
+          type: string
+          maxLength: 64
+          description: 昵称，提交时留空则回退为用户名
+          example: 测试用户
+        enabled:
+          type: boolean
+          description: 是否启用，禁用后无法登录
+          example: true
+        roleIds:
+          type: array
+          description: 绑定的角色 id（取自 `sys_role` 主键）
+          items:
+            type: integer
+            format: int64
+          example:
+            - 2
+        createTime:
+          type: string
+          format: date-time
+          description: 创建时间（服务端 `LocalDateTime.now()`，入库前截断到秒）
+          example: '2026-10-31T10:00:00'
+
+    UserForm:
+      type: object
+      description: 用户新增/修改请求体（密码只入不出）
+      required:
+        - username
+      properties:
+        username:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: '^[A-Za-z0-9_.-]+$'
+          description: 用户名（`@NotBlank @Size(max = 64) @Pattern`），全局唯一
+          example: tester
+        password:
+          type: string
+          minLength: 6
+          maxLength: 64
+          nullable: true
+          description: |
+            明文密码，服务端 bcrypt 哈希后存储。新增时必填（为空返回 400）；
+            修改时留空或传 null 表示保留原密码。
+          example: tester123
+        nickname:
+          type: string
+          maxLength: 64
+          nullable: true
+          description: 昵称，留空时使用用户名
+          example: 测试用户
+        enabled:
+          type: boolean
+          default: true
+          description: 是否启用，禁用后无法登录
+          example: true
+        roleIds:
+          type: array
+          default: []
+          description: |
+            绑定的角色 id，必须存在于 `sys_role` 中，否则返回 400，重复 id 会被去重；
+            修改时整体覆盖，传空数组表示清空该用户的全部角色。
+          items:
+            type: integer
+            format: int64
+          example:
+            - 2
+
+    Permission:
+      type: object
+      description: 权限字典项（`sys_permission`，jOOQ 生成的 pojo）
+      required:
+        - code
+        - name
+      properties:
+        id:
+          type: integer
+          format: int64
+          nullable: true
+          description: 主键
+          example: 1
+        code:
+          type: string
+          maxLength: 128
+          description: 权限编码，`@HasPermission` 注解使用该值
+          example: book:read
+        name:
+          type: string
+          maxLength: 64
+          description: 权限名称
+          example: 图书查看权限
+
+    JsonSchema:
+      type: object
+      description: |
+        JSON Schema（draft 2020-12）常用关键字子集，由 `JsonSchemaGenerator` 生成；
+        值为 null 的字段不会出现在响应中，`properties` / `items` / `additionalProperties`
+        递归使用本结构。
+      properties:
+        $schema:
+          type: string
+          description: JSON Schema 版本标识
+          example: 'https://json-schema.org/draft/2020-12/schema'
+        title:
+          type: string
+          description: 标题，默认取类名
+          example: BookForm
+        description:
+          type: string
+          description: 描述
+        type:
+          type: string
+          description: 数据类型，如 `object`、`string`、`number`、`integer`、`boolean`
+          example: object
+        format:
+          type: string
+          description: 格式，如 `date-time`、`uuid`
+        properties:
+          type: object
+          description: 对象属性定义
+          additionalProperties:
+            $ref: '#/components/schemas/JsonSchema'
+        required:
+          type: array
+          description: 必填属性名列表
+          items:
+            type: string
+        items:
+          $ref: '#/components/schemas/JsonSchema'
+        additionalProperties:
+          $ref: '#/components/schemas/JsonSchema'
+        enum:
+          type: array
+          description: 可选值列表
+          items: {}
+        default:
+          description: 默认值
+        deprecated:
+          type: boolean
+          description: 是否已废弃
+        minimum:
+          type: number
+          description: 最小值（含）
+        maximum:
+          type: number
+          description: 最大值（含）
+        exclusiveMinimum:
+          type: number
+          description: 最小值（不含）
+        exclusiveMaximum:
+          type: number
+          description: 最大值（不含）
+        multipleOf:
+          type: number
+          description: 数值倍数
+        minLength:
+          type: integer
+          format: int32
+          description: 字符串最小长度
+        maxLength:
+          type: integer
+          format: int32
+          description: 字符串最大长度
+        minItems:
+          type: integer
+          format: int32
+          description: 数组最小长度
+        maxItems:
+          type: integer
+          format: int32
+          description: 数组最大长度
+        pattern:
+          type: string
+          description: 正则表达式
+
+    PicUploadResult:
+      type: object
+      description: 图片上传结果（字段可能为 null，null 字段会被省略）
+      properties:
+        originalFileName:
+          type: string
+          nullable: true
+          description: 原始文件名
+          example: logo.png
+        fileName:
+          type: string
+          nullable: true
+          description: 服务端生成的新文件名
+          example: 3f2a9c1e8b7d4a6f9e0c.png
+        fileUrl:
+          type: string
+          nullable: true
+          description: 文件访问地址
+          example: https://cdn.example.com/cover/3f2a9c1e8b7d4a6f9e0c.png
+        thumbnailUrl:
+          type: string
+          nullable: true
+          description: 缩略图地址（服务商生成时才有）
+          example: https://cdn.example.com/cover/3f2a9c1e8b7d4a6f9e0c_thumb.png
+
+    SystemItemInfo:
+      type: object
+      description: 系统配置项信息（由 `JMicroConfigLoader` 注册，覆盖值持久化在 `sys_config` 表）
+      required:
+        - key
+        - name
+        - description
+        - value
+        - secret
+        - needRefresh
+        - group
+        - type
+        - provider
+        - providerSource
+        - order
+        - isModified
+        - tag
+        - secretPaths
+      properties:
+        key:
+          type: string
+          description: 配置项 key
+          example: demo.site.name
+        name:
+          type: string
+          description: 显示名称
+          example: 站点名称
+        description:
+          type: string
+          description: 说明
+          example: 展示在页面标题与导航栏上的名称
+        value:
+          type: string
+          description: 当前值；`secret` 项在此处已脱敏
+          example: JMicro Demo
+        formatedValue:
+          type: string
+          nullable: true
+          description: 格式化后的展示值（注意字段名为历史拼写 `formatedValue`）
+        secret:
+          type: boolean
+          description: 是否为敏感项（整体脱敏）
+          example: false
+        needRefresh:
+          type: boolean
+          description: 修改后是否需要刷新配置缓存
+          example: false
+        group:
+          $ref: '#/components/schemas/SystemGroup'
+        type:
+          $ref: '#/components/schemas/SystemItemType'
+        provider:
+          type: array
+          description: 静态可选值列表，元素为 Kotlin `Pair<String, String>` 序列化后的 `{first, second}` 对象
+          items:
+            $ref: '#/components/schemas/ProviderEntry'
+        providerSource:
+          $ref: '#/components/schemas/SystemItemOptionsSource'
+        providerKey:
+          type: string
+          nullable: true
+          description: |
+            服务端选项提供者标识（`SystemItemOptionsProvider.name`），仅 `providerSource=SERVER`
+            时有效；为空时使用配置项自身的 key
+          example: demo.roles
+        providerUrl:
+          type: string
+          nullable: true
+          description: |
+            服务端获取选项的地址，支持相对路径，前端可直接请求；为空时使用默认端点
+            `GET /system/configs/{key}/options`
+          example: /system/configs/demo.site.default-role/options
+        order:
+          type: integer
+          format: int32
+          description: 同组内排序号（升序）
+          example: 0
+        isModified:
+          type: boolean
+          description: 是否存在持久化的覆盖值（序列化字段名为 `isModified`）
+          example: false
+        tag:
+          type: array
+          description: |
+            分类标签，供 `GET /system/configs?tag=` 过滤；含 `public` 的配置项会通过
+            `GET /system/configs/public` 匿名暴露给前端
+          items:
+            type: string
+          example:
+            - public
+        secretPaths:
+          type: array
+          description: JSON 类型下需要局部脱敏的字段路径，如 `a.b.c` 或 `/a/b/c`
+          items:
+            type: string
+        schema:
+          description: JSON 类型配置项的结构描述，供前端渲染；非 JSON 类型时为 null（字段省略）
+          type: object
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/JsonSchema'
+
+    SystemGroup:
+      type: object
+      description: 配置项分组
+      required:
+        - name
+        - order
+      properties:
+        name:
+          type: string
+          description: 分组名称
+          example: 演示站点
+        order:
+          type: integer
+          format: int32
+          description: 分组排序号（升序）
+          example: 10
+
+    SystemItemType:
+      type: string
+      description: 前端渲染类型
+      enum:
+        - TEXT
+        - TEXTAREA
+        - SWITCH
+        - SELECT
+        - MULTI_SELECT
+        - JSON
+
+    SystemItemOptionsSource:
+      type: string
+      description: |
+        选项框数据来源：`LOCAL` 使用 `provider` 静态列表；`SERVER` 由服务端动态提供，
+        前端在打开编辑器时按需加载（见 `GET /system/configs/{key}/options`）
+      enum:
+        - LOCAL
+        - SERVER
+
+    ProviderEntry:
+      type: object
+      description: 可选值，`first` 为值、`second` 为显示文本
+      required:
+        - first
+        - second
+      properties:
+        first:
+          type: string
+          example: light
+        second:
+          type: string
+          example: 浅色
+
+    JMicroConfigItem:
+      type: object
+      description: 公开配置项（`SystemItem`），仅包含 key / name / value
+      required:
+        - key
+        - name
+        - value
+      properties:
+        key:
+          type: string
+          description: 配置项 key
+          example: demo.site.name
+        name:
+          type: string
+          description: 显示名称
+          example: 站点名称
+        value:
+          type: string
+          description: 当前值；JSON 类型配置项为 JSON 文本
+          example: JMicro Demo
+
+    JMicroConfigForm:
+      type: object
+      description: 配置项写入表单
+      properties:
+        value:
+          type: string
+          default: ''
+          description: |
+            新值。SWITCH 类型仅接受 `true` / `false`；JSON 类型会校验并规范化为紧凑 JSON；
+            敏感项中值为 `******` 的字段会回填旧值。
+          example: 我的站点

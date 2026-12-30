@@ -11,5 +11,23 @@
     "title": "Dashboard",
     "analytics": "Analytics",
     "workspace": "Workspace"
+  },
+  "books": {
+    "title": "Books"
+  },
+  "systemConfig": {
+    "title": "System Config"
+  },
+  "systemUser": {
+    "title": "Users"
+  },
+  "systemRole": {
+    "title": "Roles"
+  },
+  "systemPermission": {
+    "title": "Permissions"
+  },
+  "picUpload": {
+    "title": "Picture Upload"
   }
 }
